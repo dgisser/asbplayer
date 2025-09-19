@@ -70,6 +70,8 @@ import NeedRefreshDialog from './NeedRefreshDialog';
 const latestExtensionVersion = '1.11.0';
 const extensionUrl =
     'https://chromewebstore.google.com/detail/asbplayer-language-learni/hkledmpjpaehamkiehglnbelcpdflcab';
+const timestampFileName = 'asbplayer-timestamp.txt';
+const timestampWriteIntervalMs = 10000;
 const useContentStyles = makeStyles<Theme, ContentProps>((theme) => ({
     content: {
         flexGrow: 1,
@@ -88,6 +90,49 @@ const useContentStyles = makeStyles<Theme, ContentProps>((theme) => ({
     }),
 }));
 
+async function collectFilesFromDirectoryEntry(entry: FileSystemDirectoryEntry): Promise<File[]> {
+    const reader = entry.createReader();
+    const readBatch = () =>
+        new Promise<FileSystemEntry[]>((resolve, reject) => reader.readEntries(resolve, reject));
+    const files: File[] = [];
+
+    while (true) {
+        const batch = await readBatch();
+
+        if (batch.length === 0) {
+            break;
+        }
+
+        for (const item of batch) {
+            if (item.isDirectory) {
+                files.push(...(await collectFilesFromDirectoryEntry(item as FileSystemDirectoryEntry)));
+            } else {
+                files.push(
+                    await new Promise<File>((resolve, reject) =>
+                        (item as FileSystemFileEntry).file(resolve, reject)
+                    )
+                );
+            }
+        }
+    }
+
+    return files;
+}
+
+async function collectFilesFromDirectoryHandle(directoryHandle: FileSystemDirectoryHandle): Promise<File[]> {
+    const files: File[] = [];
+
+    for await (const handle of directoryHandle.values()) {
+        if (handle.kind === 'directory') {
+            files.push(...(await collectFilesFromDirectoryHandle(handle as FileSystemDirectoryHandle)));
+        } else {
+            files.push(await handle.getFile());
+        }
+    }
+
+    return files;
+}
+
 function extractSources(files: FileList | File[]): MediaSources {
     let subtitleFiles: File[] = [];
     let audioFile: File | undefined = undefined;
@@ -98,10 +143,12 @@ function extractSources(files: FileList | File[]): MediaSources {
         const extensionStartIndex = f.name.lastIndexOf('.');
 
         if (extensionStartIndex === -1) {
-            throw new LocalizedError('error.unknownExtension', { fileName: f.name });
+            console.warn(`Ignoring unsupported file without extension: ${f.name}`);
+            continue;
         }
 
-        const extension = f.name.substring(extensionStartIndex + 1, f.name.length);
+        const extension = f.name.substring(extensionStartIndex + 1).toLowerCase();
+
         switch (extension) {
             case 'ass':
             case 'srt':
@@ -139,7 +186,8 @@ function extractSources(files: FileList | File[]): MediaSources {
                 videoFile = f;
                 break;
             default:
-                throw new LocalizedError('error.unsupportedExtension', { extension });
+                console.warn(`Ignoring unsupported file extension .${extension}`);
+                break;
         }
     }
 
@@ -298,7 +346,126 @@ function App({
     const [availableTabs, setAvailableTabs] = useState<VideoTabModel[]>();
     const [lastError, setLastError] = useState<any>();
     const fileInputRef = useRef<HTMLInputElement>(null);
+    const folderInputRef = useRef<HTMLInputElement>(null);
+    const folderHandleRef = useRef<FileSystemDirectoryHandle | undefined>(undefined);
+    const folderWriteEnabledRef = useRef<boolean>(false);
+    const timestampIntervalRef = useRef<number | undefined>(undefined);
+    const timestampWritePromiseRef = useRef<Promise<void> | null>(null);
+    const lastWrittenTimestampRef = useRef<number | undefined>(undefined);
+    const fallbackFolderWarningShownRef = useRef<boolean>(false);
+    const [pendingInitialTimestamp, setPendingInitialTimestamp] = useState<number | undefined>(undefined);
     const { subtitleFiles } = sources;
+
+    const parseTimestampText = useCallback((text: string): number | undefined => {
+        const trimmed = text.trim();
+
+        if (trimmed.length === 0) {
+            return undefined;
+        }
+
+        const value = Number.parseFloat(trimmed);
+        return Number.isFinite(value) ? value : undefined;
+    }, []);
+
+    const stopTimestampWriter = useCallback(() => {
+        if (timestampIntervalRef.current !== undefined) {
+            window.clearInterval(timestampIntervalRef.current);
+            timestampIntervalRef.current = undefined;
+        }
+    }, []);
+
+    const writeTimestampOnce = useCallback(async () => {
+        if (!folderWriteEnabledRef.current) {
+            return;
+        }
+
+        if (timestampWritePromiseRef.current) {
+            return;
+        }
+
+        const directoryHandle = folderHandleRef.current;
+        const channel = videoChannelRef.current;
+
+        if (!directoryHandle || !channel) {
+            return;
+        }
+
+        const currentTime = channel.currentTime;
+
+        if (!Number.isFinite(currentTime)) {
+            return;
+        }
+
+        if (
+            lastWrittenTimestampRef.current !== undefined &&
+            Math.abs(lastWrittenTimestampRef.current - currentTime) < 0.05
+        ) {
+            return;
+        }
+
+        const promise = (async () => {
+            try {
+                const fileHandle = await directoryHandle.getFileHandle(timestampFileName, { create: true });
+                const writable = await fileHandle.createWritable();
+                await writable.write(currentTime.toFixed(3));
+                await writable.close();
+                lastWrittenTimestampRef.current = currentTime;
+            } catch (error) {
+                console.error('Failed to write timestamp file:', error);
+            }
+        })();
+
+        timestampWritePromiseRef.current = promise;
+
+        try {
+            await promise;
+        } finally {
+            if (timestampWritePromiseRef.current === promise) {
+                timestampWritePromiseRef.current = null;
+            }
+        }
+    }, []);
+
+    const startTimestampWriter = useCallback(() => {
+        stopTimestampWriter();
+        void writeTimestampOnce();
+        timestampIntervalRef.current = window.setInterval(() => {
+            void writeTimestampOnce();
+        }, timestampWriteIntervalMs);
+    }, [stopTimestampWriter, writeTimestampOnce]);
+
+    const ensureDirectoryWritePermission = useCallback(async (directoryHandle: FileSystemDirectoryHandle) => {
+        try {
+            if (typeof directoryHandle.requestPermission !== 'function') {
+                return true;
+            }
+
+            if (typeof directoryHandle.queryPermission === 'function') {
+                const current = await directoryHandle.queryPermission({ mode: 'readwrite' });
+
+                if (current === 'granted') {
+                    return true;
+                }
+            }
+
+            const result = await directoryHandle.requestPermission({ mode: 'readwrite' });
+            return result === 'granted';
+        } catch (error) {
+            console.error('Failed to confirm directory permissions:', error);
+            return false;
+        }
+    }, []);
+
+    const showFolderFallbackWarning = useCallback((message: string) => {
+        if (fallbackFolderWarningShownRef.current) {
+            return;
+        }
+
+        setAlert(message);
+        setAlertSeverity('warning');
+        setAlertOpen(true);
+        fallbackFolderWarningShownRef.current = true;
+    }, []);
 
     const handleError = useCallback(
         (message: any) => {
@@ -563,6 +730,11 @@ function App({
                 return;
             }
 
+            void writeTimestampOnce();
+            stopTimestampWriter();
+            folderHandleRef.current = undefined;
+            folderWriteEnabledRef.current = false;
+
             setSources((previous) => {
                 revokeBlobUrl(videoFileUrl);
 
@@ -574,7 +746,7 @@ function App({
             });
             setVideoFullscreen(false);
         },
-        [sources]
+        [sources, stopTimestampWriter, writeTimestampOnce]
     );
 
     const handleDownloadAudio = useCallback(
@@ -747,11 +919,85 @@ function App({
     }, []);
 
     const handleFiles = useCallback(
-        ({ files, flattenSubtitleFiles }: { files: FileList | File[]; flattenSubtitleFiles?: boolean }) => {
-            try {
-                let { subtitleFiles, videoFile } = extractSources(files);
+        ({
+            files,
+            flattenSubtitleFiles,
+            directoryHandle,
+            canWriteToDirectory,
+            initialTimestampSeconds,
+        }: {
+            files: FileList | File[];
+            flattenSubtitleFiles?: boolean;
+            directoryHandle?: FileSystemDirectoryHandle;
+            canWriteToDirectory?: boolean;
+            initialTimestampSeconds?: number;
+        }) => {
+            const fileArray = Array.from(files);
+            let timestampFile: File | undefined;
+            const filteredFiles = fileArray.filter((file) => {
+                if (file.name === timestampFileName) {
+                    timestampFile = file;
+                    return false;
+                }
 
-                setSources((previous) => {
+                return true;
+            });
+
+            let subtitleFiles: File[] = [];
+            let videoFile: File | undefined;
+
+            try {
+                ({ subtitleFiles, videoFile } = extractSources(filteredFiles));
+            } catch (e) {
+                console.error(e);
+                handleError(e);
+                return;
+            }
+
+            const previousHandle = folderHandleRef.current;
+            const previousCanWrite = folderWriteEnabledRef.current;
+
+            if (directoryHandle) {
+                if (previousHandle && previousHandle !== directoryHandle && previousCanWrite) {
+                    void writeTimestampOnce();
+                    stopTimestampWriter();
+                }
+
+                folderHandleRef.current = directoryHandle;
+                folderWriteEnabledRef.current = canWriteToDirectory === true;
+
+                if (folderWriteEnabledRef.current) {
+                    startTimestampWriter();
+                } else {
+                    stopTimestampWriter();
+                }
+            } else {
+                if (previousHandle && previousCanWrite) {
+                    void writeTimestampOnce();
+                }
+
+                folderHandleRef.current = undefined;
+                folderWriteEnabledRef.current = false;
+                stopTimestampWriter();
+            }
+
+            if (initialTimestampSeconds !== undefined) {
+                setPendingInitialTimestamp(initialTimestampSeconds);
+            } else if (timestampFile) {
+                timestampFile
+                    .text()
+                    .then((content) => {
+                        const parsed = parseTimestampText(content);
+
+                        if (parsed !== undefined) {
+                            setPendingInitialTimestamp(parsed);
+                        }
+                    })
+                    .catch((error) => console.error('Failed to read timestamp file:', error));
+            } else {
+                setPendingInitialTimestamp(undefined);
+            }
+            setSources((previous) => {
                     let videoFileUrl: string | undefined = undefined;
 
                     if (videoFile) {
@@ -793,16 +1039,12 @@ function App({
                     return sources;
                 });
 
-                if (subtitleFiles.length > 0) {
-                    const subtitleFileName = subtitleFiles[0].name;
-                    setFileName(subtitleFileName.substring(0, subtitleFileName.lastIndexOf('.')));
-                }
-            } catch (e) {
-                console.error(e);
-                handleError(e);
+            if (subtitleFiles.length > 0) {
+                const subtitleFileName = subtitleFiles[0].name;
+                setFileName(subtitleFileName.substring(0, subtitleFileName.lastIndexOf('.')));
             }
         },
-        [handleError]
+        [handleError, parseTimestampText, startTimestampWriter, stopTimestampWriter, writeTimestampOnce]
     );
 
     const handleDirectory = useCallback(
@@ -819,27 +1061,8 @@ function App({
                 return;
             }
 
-            const fileSystemDirectoryEntry = fileSystemEntry as FileSystemDirectoryEntry;
-
             try {
-                const entries = await new Promise<FileSystemEntry[]>((resolve, reject) =>
-                    fileSystemDirectoryEntry.createReader().readEntries(resolve, reject)
-                );
-
-                if (entries.find((e) => e.isDirectory)) {
-                    handleError(t('error.subdirectoriesNotAllowed'));
-                    return;
-                }
-
-                const filePromises = entries.map(
-                    (e) => new Promise<File>((resolve, reject) => (e as FileSystemFileEntry).file(resolve, reject))
-                );
-                const files: File[] = [];
-
-                for (const f of filePromises) {
-                    files.push(await f);
-                }
-
+                const files = await collectFilesFromDirectoryEntry(fileSystemEntry as FileSystemDirectoryEntry);
                 handleFiles({ files });
             } catch (e) {
                 handleError(e);
@@ -1064,7 +1287,171 @@ function App({
         }
     }, [handleFiles]);
 
+    const handleFolderInputChange = useCallback(() => {
+        const files = folderInputRef.current?.files;
+
+        if (files && files.length > 0) {
+            showFolderFallbackWarning('Timestamp saving is not available in this browser configuration.');
+
+            handleFiles({ files });
+            folderInputRef.current!.value = '';
+        }
+    }, [handleFiles, showFolderFallbackWarning]);
+
     const handleFileSelector = useCallback(() => fileInputRef.current?.click(), []);
+
+    const handleFolderSelector = useCallback(async () => {
+        if (typeof window.showDirectoryPicker !== 'function') {
+            showFolderFallbackWarning(
+                'This browser does not support direct folder access. Using fallback picker without timestamp saving.'
+            );
+
+            folderInputRef.current?.click();
+            return;
+        }
+
+        try {
+            const directoryHandle = await window.showDirectoryPicker();
+            const canWrite = await ensureDirectoryWritePermission(directoryHandle);
+            const allFiles = await collectFilesFromDirectoryHandle(directoryHandle);
+            const files: File[] = [];
+            let initialTimestamp: number | undefined;
+
+            for (const file of allFiles) {
+                if (file.name === timestampFileName) {
+                    const parsed = parseTimestampText(await file.text());
+
+                    if (parsed !== undefined) {
+                        initialTimestamp = parsed;
+                    }
+
+                    continue;
+                }
+
+                files.push(file);
+            }
+
+            if (!canWrite && !fallbackFolderWarningShownRef.current) {
+                showFolderFallbackWarning('Failed to obtain write access to the folder. Timestamp saving disabled for this session.');
+            }
+
+            handleFiles({
+                files,
+                directoryHandle,
+                canWriteToDirectory: canWrite,
+                initialTimestampSeconds: initialTimestamp,
+            });
+        } catch (error) {
+            if (error instanceof DOMException) {
+                if (error.name === 'AbortError') {
+                    return;
+                }
+
+                if (error.name === 'SecurityError' || error.name === 'NotAllowedError') {
+                    console.error('showDirectoryPicker unavailable or denied:', error);
+                    showFolderFallbackWarning(
+                        'Unable to access the folder directly. Using fallback picker without timestamp saving.'
+                    );
+                    folderInputRef.current?.click();
+                    return;
+                }
+            }
+
+            console.error('showDirectoryPicker failed:', error);
+            showFolderFallbackWarning(
+                'Unable to access the folder directly. Using fallback picker without timestamp saving.'
+            );
+            folderInputRef.current?.click();
+            return;
+        }
+    }, [ensureDirectoryWritePermission, handleError, handleFiles, parseTimestampText, showFolderFallbackWarning, t]);
+
+    useEffect(() => {
+        if (pendingInitialTimestamp === undefined) {
+            return;
+        }
+
+        let cancelled = false;
+        let retryHandle: number | undefined;
+        let unsubscribe: (() => void) | undefined;
+
+        const applyTimestamp = () => {
+            if (cancelled) {
+                return;
+            }
+
+            const channel = videoChannelRef.current;
+
+            if (!channel) {
+                retryHandle = window.setTimeout(applyTimestamp, 200);
+                return;
+            }
+
+            const seek = () => {
+                if (cancelled) {
+                    return;
+                }
+
+                channel.currentTime = pendingInitialTimestamp;
+                setPendingInitialTimestamp(undefined);
+            };
+
+            if (channel.readyState >= 3) {
+                seek();
+                return;
+            }
+
+            unsubscribe = channel.onReady(() => {
+                seek();
+            });
+        };
+
+        applyTimestamp();
+
+        return () => {
+            cancelled = true;
+
+            if (retryHandle !== undefined) {
+                window.clearTimeout(retryHandle);
+            }
+
+            unsubscribe?.();
+        };
+    }, [pendingInitialTimestamp, sources.videoFileUrl]);
+
+    useEffect(() => {
+        return () => {
+            void writeTimestampOnce();
+            stopTimestampWriter();
+        };
+    }, [stopTimestampWriter, writeTimestampOnce]);
+
+    useEffect(() => {
+        const handleBeforeUnload = () => {
+            void writeTimestampOnce();
+        };
+
+        window.addEventListener('beforeunload', handleBeforeUnload);
+        return () => {
+            window.removeEventListener('beforeunload', handleBeforeUnload);
+        };
+    }, [writeTimestampOnce]);
+
+    useEffect(() => {
+        if (folderInputRef.current) {
+            const input = folderInputRef.current;
+            input.setAttribute('webkitdirectory', '');
+            input.setAttribute('directory', '');
+            input.setAttribute('mozdirectory', '');
+            input.setAttribute('msdirectory', '');
+            input.setAttribute('odirectory', '');
+            (input as HTMLInputElement & { webkitdirectory?: boolean }).webkitdirectory = true;
+            (input as HTMLInputElement & { directory?: boolean }).directory = true;
+            (input as HTMLInputElement & { mozdirectory?: boolean }).mozdirectory = true;
+            (input as HTMLInputElement & { msdirectory?: boolean }).msdirectory = true;
+            (input as HTMLInputElement & { odirectory?: boolean }).odirectory = true;
+        }
+    }, []);
 
     const handleVideoElementSelected = useCallback(
         async (videoElement: VideoTabModel) => {
@@ -1363,6 +1750,13 @@ function App({
                                 multiple
                                 hidden
                             />
+                            <input
+                                ref={folderInputRef}
+                                onChange={handleFolderInputChange}
+                                type="file"
+                                multiple
+                                hidden
+                            />
                             <Content drawerWidth={drawerWidth} drawerOpen={effectiveCopyHistoryOpen}>
                                 <Paper square style={{ width: '100%', height: '100%', position: 'relative' }}>
                                     {nothingLoaded && (
@@ -1375,6 +1769,7 @@ function App({
                                             appBarHidden={appBarHidden}
                                             videoElements={availableTabs ?? []}
                                             onFileSelector={handleFileSelector}
+                                            onFolderSelector={handleFolderSelector}
                                             onVideoElementSelected={handleVideoElementSelected}
                                         />
                                     )}

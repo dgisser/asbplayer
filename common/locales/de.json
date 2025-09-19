@@ -282,7 +282,7 @@
         "manualMiningIntervalPrompt": "Use mining shortcut again to select time range"
     },
     "landing": {
-        "cta": "Untertitel und Medien hierher ziehen oder <1>suchen</1>",
+        "cta": "Untertitel und Medien hierher ziehen oder <1>Dateien durchsuchen</1> oder <3>Ordner durchsuchen</3>",
         "extensionNotInstalled": "Installiere die <1>Chrome-Erweiterung</1>",
         "extensionUpdateAvailable": "Ein <1>Update</1> ist verfügbar",
         "noSubtitles": "No subtitles",

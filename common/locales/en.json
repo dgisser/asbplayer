@@ -282,7 +282,7 @@
         "manualMiningIntervalPrompt": "Use mining shortcut again"
     },
     "landing": {
-        "cta": "Drag and drop subtitle and media files, or <1>browse</1>.",
+        "cta": "Drag and drop subtitle and media files, or <1>browse files</1> or <3>browse folders</3>.",
         "extensionNotInstalled": "Install the <1>Chrome extension</1> to sync subtitles with streaming video.",
         "extensionUpdateAvailable": "An extension <1>update</1> is available.",
         "noSubtitles": "No subtitles",

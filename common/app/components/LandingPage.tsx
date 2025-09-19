@@ -53,6 +53,9 @@ interface Props {
     onFileSelector: React.MouseEventHandler<HTMLAnchorElement> &
         React.MouseEventHandler<HTMLSpanElement> &
         React.MouseEventHandler<HTMLLabelElement>;
+    onFolderSelector: React.MouseEventHandler<HTMLAnchorElement> &
+        React.MouseEventHandler<HTMLSpanElement> &
+        React.MouseEventHandler<HTMLLabelElement>;
     onVideoElementSelected: (videoElement: VideoTabModel) => void;
 }
 
@@ -65,6 +68,7 @@ export default function LandingPage({
     appBarHidden,
     videoElements,
     onFileSelector,
+    onFolderSelector,
     onVideoElementSelected,
 }: Props) {
     const appBarHeight = useAppBarHeight();
@@ -84,7 +88,16 @@ export default function LandingPage({
                                 color="primary"
                                 component="label"
                             >
-                                browse
+                                browse files
+                            </Link>
+                            {' or '}
+                            <Link
+                                className={classes.browseLink}
+                                onClick={onFolderSelector}
+                                color="primary"
+                                component="label"
+                            >
+                                browse folders
                             </Link>
                             .
                         </Trans>
